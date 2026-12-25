@@ -27,6 +27,7 @@
 //! | `POST /api/instances/discover` | `discover` | a live registered instance |
 //! | `POST /api/instances/tasks/submit` | `task.submit` | a live registered instance |
 //! | `POST /api/instances/inbox` | `inbox.claim` | the target, long-polling |
+//! | `POST /api/instances/tasks/renew` | `task.renew` | the target, while it holds the claim |
 //! | `POST /api/instances/tasks/result` | `task.result` | the target |
 //! | `POST /api/instances/tasks/status` | `task.status` | the submitter or the target |
 //! | `GET /api/runtime/instances` | — | operators and the orchestrator, behind the internal-token gate |
@@ -40,6 +41,7 @@
 //! The task board survives a restart only with `NOETL_INSTANCE_STORE=postgres` ([`store`]).
 //! `NOETL_INSTANCE_TRUST=enroll` adds one-time enrollment tokens to the allowlist ([`enroll`]).
 //! `NOETL_INSTANCE_PUSH=true` pushes new tasks to `reach: push` instances ([`InstanceState::push_task`]).
+//! `NOETL_INSTANCE_TASK_LEASE_SECS` sets how long a claim leases a task ([`TASK_LEASE_ENV`]).
 
 // The handlers return an early `Response` as their error, which is what axum hands back
 // anyway; boxing it would only add an allocation per refusal.
@@ -78,7 +80,7 @@ use gate::{Admitted, Gate, Refusal};
 use graph::GraphSink;
 use identity::SignedEnvelope;
 use registry::{Capabilities, Query, Registry, Upsert};
-use tasks::{Board, Completion, NewTask, PlaybookRef};
+use tasks::{Board, Completion, NewTask, PlaybookRef, Renewal};
 
 /// Mounts the instance routes. Strict `== "true"`.
 pub const REGISTRY_ENV: &str = noetl_orchestrate_core::dsl::INSTANCE_REGISTRY_ENV;
@@ -99,6 +101,21 @@ pub fn push_concurrency(value: Option<&str>) -> usize {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(DEFAULT_PUSH_CONCURRENCY)
         .clamp(1, 1024)
+}
+
+/// How long a claim leases a task to its target, in whole seconds: 5..=3600, default 300
+/// ([`tasks::DEFAULT_VISIBILITY_MS`]). The target renews the lease while it holds the claim
+/// (`POST /api/instances/tasks/renew`); when it stops, the lease lapses after this long and
+/// the task is handed out again.
+pub const TASK_LEASE_ENV: &str = "NOETL_INSTANCE_TASK_LEASE_SECS";
+
+/// [`TASK_LEASE_ENV`]'s value in milliseconds: `None` unless it is a whole number of seconds
+/// within the bounds.
+pub fn task_lease_ms(value: &str) -> Option<i64> {
+    let ms = value.trim().parse::<i64>().ok()?.checked_mul(1000)?;
+    (tasks::MIN_VISIBILITY_MS..=tasks::MAX_VISIBILITY_MS)
+        .contains(&ms)
+        .then_some(ms)
 }
 
 /// Allowed push origins that are plain `http://` to a host other than loopback: the push
@@ -738,11 +755,15 @@ impl InstanceState {
     }
 
     pub fn from_env() -> Self {
-        let mut s = InstanceState::new(
-            Gate::from_env(),
-            Registry::from_env(),
-            Board::new(tasks::DEFAULT_VISIBILITY_MS),
-        );
+        let lease_ms = match std::env::var(TASK_LEASE_ENV) {
+            Err(_) => tasks::DEFAULT_VISIBILITY_MS,
+            Ok(v) => task_lease_ms(&v).unwrap_or_else(|| {
+                tracing::warn!(value = %v, "{TASK_LEASE_ENV} is not a whole number of seconds in 5..=3600; using the default, {} s", tasks::DEFAULT_VISIBILITY_MS / 1000);
+                tasks::DEFAULT_VISIBILITY_MS
+            }),
+        };
+        let mut s =
+            InstanceState::new(Gate::from_env(), Registry::from_env(), Board::new(lease_ms));
         s.callbacks = CallbackPolicy::from_env();
         if std::env::var(PUSH_ENV).ok().as_deref() == Some("true") {
             let policy =
@@ -1159,6 +1180,26 @@ mod push_tests {
         let e = p.check("https://other.example/cb").unwrap_err();
         assert!(e.contains("NOETL_AGENT_CALLBACK_ORIGINS"), "{e}");
         assert!(e.starts_with("callback_url origin"), "{e}");
+    }
+
+    #[test]
+    fn the_task_lease_is_whole_seconds_within_its_bounds() {
+        assert_eq!(task_lease_ms("300"), Some(tasks::DEFAULT_VISIBILITY_MS));
+        assert_eq!(task_lease_ms(" 20 "), Some(20_000));
+        assert_eq!(task_lease_ms("5"), Some(5_000));
+        assert_eq!(task_lease_ms("3600"), Some(3_600_000));
+        for bad in [
+            "",
+            "nope",
+            "4",
+            "3601",
+            "0",
+            "-20",
+            "1.5",
+            "99999999999999999999",
+        ] {
+            assert_eq!(task_lease_ms(bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -1783,6 +1824,60 @@ async fn result(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope>)
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RenewBody {
+    task_id: String,
+    claim_id: String,
+}
+
+/// Extend the lease of a claim the target still holds: the task runs, or waits behind
+/// another one. Answered like a result: `renewed` with the lease's new end once it is on the
+/// board (its store write is retried with the next one if it failed), and a claim that is no
+/// longer current, or a task that has ended, is accepted and ignored with the reason, so the
+/// target learns its claim is gone.
+async fn renew(State(s): State<InstanceState>, Json(env): Json<SignedEnvelope>) -> Response {
+    let a = tri!(s.admit(&env, "task.renew"));
+    let b: RenewBody = tri!(body(&a));
+    let now = s.now();
+    let done = s.board.lock().unwrap_or_else(|p| p.into_inner()).renew(
+        &a.instance_id,
+        &b.task_id,
+        &b.claim_id,
+        now,
+    );
+    match done {
+        Ok(Renewal::Renewed(until)) => {
+            s.flush().await;
+            crate::metrics::record_instance("task_lease_renewed");
+            Json(json!({
+                "task_id": b.task_id,
+                "renewed": true,
+                "lease_until_ms": until,
+                "lease_ms": (until - now).max(0),
+            }))
+            .into_response()
+        }
+        Ok(r) => {
+            crate::metrics::record_instance("task_stale");
+            let why = if r == Renewal::Stale {
+                "stale"
+            } else {
+                "ended"
+            };
+            (
+                StatusCode::ACCEPTED,
+                Json(json!({"task_id": b.task_id, "renewed": false, "reason": why})),
+            )
+                .into_response()
+        }
+        Err(e) => error(
+            StatusCode::from_u16(e.status).unwrap_or(StatusCode::NOT_FOUND),
+            e.reason,
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StatusBody {
     task_id: String,
 }
@@ -2181,6 +2276,7 @@ pub fn routes_for(state: InstanceState) -> Router {
         .route("/api/instances/discover", post(discover))
         .route("/api/instances/tasks/submit", post(submit))
         .route("/api/instances/inbox", post(inbox))
+        .route("/api/instances/tasks/renew", post(renew))
         .route("/api/instances/tasks/result", post(result))
         .route("/api/instances/tasks/status", post(status))
         .route("/api/instances/enroll", post(enroll_route))
@@ -2316,8 +2412,15 @@ pub fn routes(pool: &crate::db::DbPool) -> (Router, Router, Option<InstanceState
         tracing::warn!("NOETL_INSTANCE_TRUST=open: any instance with a valid key can register. Development only.");
     }
     spawn_sweeper(state.clone());
+    let task_lease_secs = state
+        .board
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .visibility_ms
+        / 1000;
     tracing::info!(
         graph = state.graph.is_some(),
+        task_lease_secs,
         "instance registry serving at /api/instances"
     );
     (

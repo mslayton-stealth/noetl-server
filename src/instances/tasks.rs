@@ -7,8 +7,11 @@
 //!
 //! # Claims and redelivery
 //!
-//! A claim leases the task to B for [`DEFAULT_VISIBILITY_MS`] and hands out a fresh
-//! `claim_id`. A result must quote the current `claim_id`. If B dies mid-run, the lease
+//! A claim leases the task to B for the board's `visibility_ms` ([`DEFAULT_VISIBILITY_MS`]
+//! unless `NOETL_INSTANCE_TASK_LEASE_SECS` says otherwise) and hands out a fresh `claim_id`.
+//! A result must quote the current `claim_id`. While B holds the claim (the task runs, or
+//! waits behind another one) it renews the lease ([`Board::renew`]), so a run longer than the
+//! lease is not handed out again. If B dies mid-run, the renewals stop, the lease
 //! lapses, the next claim redelivers the task with a new `claim_id`, and a late result from
 //! the first attempt is answered `stale` rather than overwriting the second. That is the
 //! container-callback rule: stale and duplicate completions are accepted and ignored, never a
@@ -38,6 +41,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const DEFAULT_VISIBILITY_MS: i64 = 5 * 60 * 1000;
+/// The bounds of a configured lease (`NOETL_INSTANCE_TASK_LEASE_SECS`).
+pub const MIN_VISIBILITY_MS: i64 = 5 * 1000;
+pub const MAX_VISIBILITY_MS: i64 = 60 * 60 * 1000;
 pub const DEFAULT_DEADLINE_MS: i64 = 15 * 60 * 1000;
 pub const MAX_DEADLINE_MS: i64 = 24 * 60 * 60 * 1000;
 pub const MAX_QUEUED_PER_TARGET: usize = 256;
@@ -216,6 +222,19 @@ pub struct Claimed {
     pub payload: Value,
     pub deadline_ms: i64,
     pub attempt: u32,
+    /// How long the claim's lease runs from now (ms), so the target can time its renewals.
+    pub lease_ms: i64,
+}
+
+/// What a lease renewal came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Renewal {
+    /// The lease was extended; it now ends at this time (ms).
+    Renewed(i64),
+    /// The task had already ended. Accepted and ignored.
+    Ended,
+    /// The claim is no longer the task's current one. Accepted and ignored.
+    Stale,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,6 +408,7 @@ impl Board {
                 payload: t.payload.clone(),
                 deadline_ms: t.deadline_ms,
                 attempt: t.attempts,
+                lease_ms: t.lease_until_ms - now,
             });
         }
         out
@@ -418,6 +438,7 @@ impl Board {
             payload: t.payload.clone(),
             deadline_ms: t.deadline_ms,
             attempt: t.attempts,
+            lease_ms: t.lease_until_ms - now,
         })
     }
 
@@ -436,6 +457,39 @@ impl Board {
         t.rev += 1;
         self.changed.insert(task_id.to_string());
         true
+    }
+
+    /// Extend the lease of the claim `instance` holds on `task_id`, by the rule a claim sets
+    /// it: `visibility_ms` from now, never past the deadline. The target calls this while it
+    /// still holds the claim (the task runs, or waits behind another one), so a run longer
+    /// than the lease is not handed out again. Like a result, a renewal must quote the
+    /// current `claim_id`; one that does not is answered [`Renewal::Stale`], which tells the
+    /// target its claim is gone.
+    pub fn renew(
+        &mut self,
+        instance: &str,
+        task_id: &str,
+        claim_id: &str,
+        now: i64,
+    ) -> Result<Renewal, BoardError> {
+        let visibility_ms = self.visibility_ms;
+        let t = self
+            .tasks
+            .get_mut(task_id)
+            .ok_or_else(|| err(404, "unknown task"))?;
+        if t.to != instance {
+            return Err(err(404, "unknown task"));
+        }
+        if t.state.is_terminal() {
+            return Ok(Renewal::Ended);
+        }
+        if t.state != State::Claimed || t.claim_id.as_deref() != Some(claim_id) {
+            return Ok(Renewal::Stale);
+        }
+        t.lease_until_ms = (now + visibility_ms).min(t.deadline_ms);
+        t.rev += 1;
+        self.changed.insert(task_id.to_string());
+        Ok(Renewal::Renewed(t.lease_until_ms))
     }
 
     /// Is `claim_id` still the live claim on `task_id` (not completed, failed, expired,
@@ -943,6 +997,97 @@ mod tests {
             Completion::Recorded
         );
         assert_eq!(b.get(B, &id).unwrap().result, Some(json!(2)));
+    }
+
+    /// A claim says how long its lease runs, capped at the deadline.
+    #[test]
+    fn a_claim_names_the_length_of_its_lease() {
+        let mut b = Board::new(10_000);
+        let id = new(&mut b, 0);
+        assert_eq!(b.claim(B, 1, 5).remove(0).lease_ms, 10_000);
+        // The deadline is 60 s after the submit: a claim at 55 s gets what is left.
+        assert_eq!(b.claim_one(B, &id, 55_000).unwrap().lease_ms, 5_000);
+    }
+
+    #[test]
+    fn a_renewed_lease_is_not_redelivered_and_the_run_completes_once() {
+        let mut b = Board::new(10_000);
+        let id = new(&mut b, 0);
+        let c = b.claim(B, 1, 0).remove(0);
+        b.take_changes();
+        assert_eq!(
+            b.renew(B, &id, &c.claim_id, 8_000).unwrap(),
+            Renewal::Renewed(18_000)
+        );
+        // The renewal is a change the durable store gets, with the new lease.
+        let ch = b.take_changes();
+        assert_eq!(ch.upserts.len(), 1);
+        assert_eq!(ch.upserts[0].lease_until_ms, 18_000);
+        assert_eq!(ch.upserts[0].claim_id.as_deref(), Some(c.claim_id.as_str()));
+        assert!(!b.has_work(B, 17_999), "past the first lease, still leased");
+        assert!(b.claim(B, 1, 17_999).is_empty());
+        assert_eq!(
+            b.renew(B, &id, &c.claim_id, 17_000).unwrap(),
+            Renewal::Renewed(27_000)
+        );
+        assert_eq!(
+            b.complete(B, &id, &c.claim_id, Ok(json!(1)), 25_000)
+                .unwrap(),
+            Completion::Recorded
+        );
+        let t = b.get(A, &id).unwrap();
+        assert_eq!((t.state, t.attempts), (State::Completed, 1));
+        assert_eq!(
+            b.renew(B, &id, &c.claim_id, 25_001).unwrap(),
+            Renewal::Ended
+        );
+    }
+
+    #[test]
+    fn a_renewal_needs_the_current_claim_and_never_passes_the_deadline() {
+        let mut b = Board::new(10_000);
+        let id = new(&mut b, 0);
+        assert_eq!(
+            b.renew(B, &id, "claim-none", 1).unwrap(),
+            Renewal::Stale,
+            "queued: nobody holds a claim"
+        );
+        let first = b.claim(B, 1, 0).remove(0);
+        assert_eq!(b.renew(A, &id, &first.claim_id, 1).unwrap_err().status, 404);
+        assert_eq!(
+            b.renew(B, "rt-nope", &first.claim_id, 1)
+                .unwrap_err()
+                .status,
+            404
+        );
+        assert_eq!(b.renew(B, &id, "claim-wrong", 1).unwrap(), Renewal::Stale);
+        // A lapsed lease that nobody has taken yet can still be renewed by its holder.
+        assert_eq!(
+            b.renew(B, &id, &first.claim_id, 12_000).unwrap(),
+            Renewal::Renewed(22_000)
+        );
+        // Once it lapses and is redelivered, the first claim is gone.
+        let second = b.claim(B, 1, 22_000).remove(0);
+        b.take_changes();
+        assert_eq!(
+            b.renew(B, &id, &first.claim_id, 22_001).unwrap(),
+            Renewal::Stale
+        );
+        assert!(
+            b.take_changes().is_empty(),
+            "a refused renewal changes nothing"
+        );
+        // The deadline (60 s after the submit) caps the lease.
+        assert_eq!(
+            b.renew(B, &id, &second.claim_id, 55_000).unwrap(),
+            Renewal::Renewed(60_000)
+        );
+        // A released claim cannot be renewed.
+        assert!(b.release(&id, &second.claim_id));
+        assert_eq!(
+            b.renew(B, &id, &second.claim_id, 55_001).unwrap(),
+            Renewal::Stale
+        );
     }
 
     #[test]

@@ -7422,7 +7422,7 @@ mod tests {
 // tells "this build has it and nothing happened" apart from "this build predates it".
 // ---------------------------------------------------------------------------
 
-pub const INSTANCE_OUTCOMES: [&str; 26] = [
+pub const INSTANCE_OUTCOMES: [&str; 27] = [
     "registered",
     "renewed",
     "deregistered",
@@ -7435,6 +7435,8 @@ pub const INSTANCE_OUTCOMES: [&str; 26] = [
     "task_failed",
     "task_stale",
     "task_expired",
+    // A target extended the lease of a claim it still holds (a run longer than the lease).
+    "task_lease_renewed",
     "callback_delivered",
     "callback_failed",
     "graph_written",

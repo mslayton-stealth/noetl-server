@@ -559,3 +559,97 @@ write = true
     assert_eq!(node["data"]["active"], false, "{node}");
     graph.shutdown(Duration::from_secs(5)).await;
 }
+
+/// A run longer than the lease: the target renews its claim, the task is not handed out
+/// again, and the result of the one run is recorded. A renewal must quote the current claim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_target_that_renews_its_lease_keeps_the_task_and_completes_it_once() {
+    let a = InstanceKey::from_seed([30; 32]);
+    let b = InstanceKey::from_seed([31; 32]);
+    let h = Harness::start(&[&a, &b], None).await;
+    for (k, offers) in [(&a, &[][..]), (&b, &["edge/*"][..])] {
+        let (s, r) = h
+            .call(
+                k,
+                "/api/instances/register",
+                "register",
+                daemon(offers, true, &[]),
+            )
+            .await;
+        assert_eq!(s, 200, "{r}");
+    }
+    let (s, sub) = h
+        .call(
+            &a,
+            "/api/instances/tasks/submit",
+            "task.submit",
+            json!({"target": {"instance_id": b.id()}, "playbook": {"path": "edge/long"}, "payload": {}}),
+        )
+        .await;
+    assert_eq!(s, 202, "{sub}");
+    let task_id = sub["task_id"].as_str().unwrap().to_string();
+    let (s, r) = h
+        .call(&b, "/api/instances/inbox", "inbox.claim", json!({}))
+        .await;
+    assert_eq!(s, 200, "{r}");
+    let t = &r["tasks"][0];
+    assert_eq!(t["task_id"], task_id.as_str());
+    // The harness board leases for 30 s, and the claim says so.
+    assert_eq!(t["lease_ms"], 30_000);
+    let claim_id = t["claim_id"].as_str().unwrap().to_string();
+    let renew = |claim_id: &str| json!({"task_id": task_id, "claim_id": claim_id});
+    let (route, purpose) = ("/api/instances/tasks/renew", "task.renew");
+
+    // 20 s into the run the target renews: the lease now ends 30 s from here.
+    let t0 = h.clock.fetch_add(20_000, Ordering::SeqCst);
+    let (s, r) = h.call(&b, route, purpose, renew(&claim_id)).await;
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(r["renewed"], true);
+    assert_eq!(r["lease_ms"], 30_000);
+    assert_eq!(r["lease_until_ms"], t0 + 50_000);
+    // Only the target may renew, only with the current claim, only on this route.
+    let (s, _) = h.call(&a, route, purpose, renew(&claim_id)).await;
+    assert_eq!(s, 404);
+    let (s, r) = h.call(&b, route, purpose, renew("claim-wrong")).await;
+    assert_eq!((s, r["reason"].clone()), (202, json!("stale")), "{r}");
+    let env = h.sign(&b, "task.result", renew(&claim_id));
+    let (s, _) = h.post_env(route, &env).await;
+    assert_eq!(s, 400, "a request signed for another route");
+
+    // 40 s in, past the first lease: the task is still leased, so nothing is handed out.
+    h.clock.fetch_add(20_000, Ordering::SeqCst);
+    let (s, r) = h
+        .call(&b, "/api/instances/inbox", "inbox.claim", json!({}))
+        .await;
+    assert_eq!(s, 200, "{r}");
+    assert_eq!(r["tasks"], json!([]));
+    let (s, r) = h
+        .call(
+            &b,
+            "/api/instances/tasks/result",
+            "task.result",
+            json!({"task_id": task_id, "claim_id": claim_id, "state": "completed", "result": {"ran": 1}}),
+        )
+        .await;
+    assert_eq!((s, r["recorded"].clone()), (200, json!(true)), "{r}");
+    let (s, v) = h
+        .call(
+            &a,
+            "/api/instances/tasks/status",
+            "task.status",
+            json!({"task_id": task_id}),
+        )
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(
+        (
+            v["state"].clone(),
+            v["attempts"].clone(),
+            v["result"].clone()
+        ),
+        (json!("completed"), json!(1), json!({"ran": 1}))
+    );
+    // The task has ended: a late renewal is accepted and ignored.
+    let (s, r) = h.call(&b, route, purpose, renew(&claim_id)).await;
+    assert_eq!((s, r["reason"].clone()), (202, json!("ended")), "{r}");
+}
